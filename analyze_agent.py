@@ -28,7 +28,12 @@ class AnalyzeAgent:
             "ml_advanced": self._ml_advanced_strategy,
             "mean_reversion": self._mean_reversion_strategy,
             "breakout": self._breakout_strategy,
-            "volume_weighted": self._volume_weighted_strategy
+            "volume_weighted": self._volume_weighted_strategy,
+            "kdj": self._kdj_strategy,
+            "triple_screen": self._triple_screen_strategy,
+            "adaptive_ma": self._adaptive_ma_strategy,
+            "multi_factor": self._multi_factor_strategy,
+            "ichimoku": self._ichimoku_strategy
         }
         
         # 机器学习模型
@@ -362,6 +367,202 @@ class AnalyzeAgent:
         
         return signals
     
+    def _kdj_strategy(self, data: pd.DataFrame, params: Dict) -> pd.Series:
+        """KDJ策略"""
+        period = params.get("period", 9)
+        signal_period = params.get("signal_period", 3)
+        
+        # 计算KDJ指标
+        low_min = data['close'].rolling(window=period).min()
+        high_max = data['close'].rolling(window=period).max()
+        
+        data['rsv'] = (data['close'] - low_min) / (high_max - low_min) * 100
+        data['k'] = data['rsv'].ewm(com=signal_period - 1, adjust=False).mean()
+        data['d'] = data['k'].ewm(com=signal_period - 1, adjust=False).mean()
+        data['j'] = 3 * data['k'] - 2 * data['d']
+        
+        # 生成信号
+        signals = pd.Series(0, index=data.index)
+        signals[(data['k'] > data['d']) & (data['k'].shift(1) <= data['d'].shift(1))] = 1  # K上穿D，买入
+        signals[(data['k'] < data['d']) & (data['k'].shift(1) >= data['d'].shift(1))] = -1  # K下穿D，卖出
+        
+        # 超买超卖过滤
+        signals[data['k'] > 80] = -1  # 超买区域，卖出
+        signals[data['k'] < 20] = 1  # 超卖区域，买入
+        
+        return signals
+    
+    def _triple_screen_strategy(self, data: pd.DataFrame, params: Dict) -> pd.Series:
+        """三重滤网策略"""
+        long_period = params.get("long_period", 50)
+        medium_period = params.get("medium_period", 20)
+        short_period = params.get("short_period", 5)
+        
+        # 第一重滤网：趋势判断（大周期）
+        data['ma_long'] = data['close'].rolling(window=long_period).mean()
+        trend_up = data['close'] > data['ma_long']
+        
+        # 第二重滤网：震荡指标（中周期）
+        data['macd_fast'] = data['close'].ewm(span=12, adjust=False).mean()
+        data['macd_slow'] = data['close'].ewm(span=26, adjust=False).mean()
+        data['macd'] = data['macd_fast'] - data['macd_slow']
+        data['macd_signal'] = data['macd'].ewm(span=9, adjust=False).mean()
+        
+        # 第三重滤网：精准入场（小周期）
+        data['rsi'] = self._calculate_rsi(data['close'], 14)
+        
+        # 生成信号
+        signals = pd.Series(0, index=data.index)
+        
+        # 上升趋势中，寻找买入机会
+        buy_condition = trend_up & (data['macd'] > data['macd_signal']) & (data['rsi'] < 50)
+        signals[buy_condition] = 1
+        
+        # 下降趋势中，寻找卖出机会
+        sell_condition = (~trend_up) & (data['macd'] < data['macd_signal']) & (data['rsi'] > 50)
+        signals[sell_condition] = -1
+        
+        return signals
+    
+    def _adaptive_ma_strategy(self, data: pd.DataFrame, params: Dict) -> pd.Series:
+        """自适应均线策略"""
+        fast_period = params.get("fast_period", 2)
+        slow_period = params.get("slow_period", 30)
+        lookback = params.get("lookback", 10)
+        
+        # 计算价格波动率
+        data['returns'] = data['close'].pct_change()
+        data['volatility'] = data['returns'].rolling(window=lookback).std()
+        
+        # 自适应均线：根据波动率调整均线周期
+        volatility_normalized = (data['volatility'] - data['volatility'].min()) / (data['volatility'].max() - data['volatility'].min())
+        adaptive_period = slow_period - (slow_period - fast_period) * volatility_normalized
+        
+        # 计算自适应EMA
+        data['adaptive_ma'] = data['close'].copy()
+        for i in range(1, len(data)):
+            if pd.isna(adaptive_period.iloc[i]):
+                continue
+            alpha = 2 / (adaptive_period.iloc[i] + 1)
+            data['adaptive_ma'].iloc[i] = alpha * data['close'].iloc[i] + (1 - alpha) * data['adaptive_ma'].iloc[i - 1]
+        
+        # 生成信号
+        signals = pd.Series(0, index=data.index)
+        signals[data['close'] > data['adaptive_ma']] = 1
+        signals[data['close'] < data['adaptive_ma']] = -1
+        
+        return signals
+    
+    def _multi_factor_strategy(self, data: pd.DataFrame, params: Dict) -> pd.Series:
+        """多因子综合策略"""
+        # 计算多个技术指标因子
+        # 1. 均线因子
+        data['ma5'] = data['close'].rolling(window=5).mean()
+        data['ma20'] = data['close'].rolling(window=20).mean()
+        data['ma60'] = data['close'].rolling(window=60).mean()
+        
+        # 2. 动量因子
+        data['momentum_10'] = data['close'].pct_change(periods=10)
+        data['momentum_20'] = data['close'].pct_change(periods=20)
+        
+        # 3. 波动率因子
+        data['returns'] = data['close'].pct_change()
+        data['volatility'] = data['returns'].rolling(window=20).std()
+        
+        # 4. RSI因子
+        data['rsi'] = self._calculate_rsi(data['close'], 14)
+        
+        # 5. MACD因子
+        data['ema12'] = data['close'].ewm(span=12, adjust=False).mean()
+        data['ema26'] = data['close'].ewm(span=26, adjust=False).mean()
+        data['macd'] = data['ema12'] - data['ema26']
+        
+        # 综合评分（简单加权）
+        score = pd.Series(0, index=data.index)
+        
+        # 均线排列得分
+        ma_score = ((data['ma5'] > data['ma20']) & (data['ma20'] > data['ma60'])).astype(int) * 2
+        
+        # 动量得分
+        momentum_score = (data['momentum_10'] > 0).astype(int) + (data['momentum_20'] > 0).astype(int)
+        
+        # 相对强弱得分
+        rsi_score = ((data['rsi'] > 30) & (data['rsi'] < 70)).astype(int)
+        
+        # MACD得分
+        macd_score = (data['macd'] > 0).astype(int)
+        
+        # 波动率调整（低波动率加分）
+        vol_score = (data['volatility'] < data['volatility'].rolling(window=60).mean()).astype(int)
+        
+        # 综合得分
+        total_score = ma_score + momentum_score + rsi_score + macd_score + vol_score
+        
+        # 生成信号
+        signals = pd.Series(0, index=data.index)
+        signals[total_score >= 4] = 1  # 高分买入
+        signals[total_score <= 1] = -1  # 低分卖出
+        
+        return signals
+    
+    def _ichimoku_strategy(self, data: pd.DataFrame, params: Dict) -> pd.Series:
+        """一目均衡表策略"""
+        tenkan_period = params.get("tenkan_period", 9)
+        kijun_period = params.get("kijun_period", 26)
+        senkou_span_b_period = params.get("senkou_span_b_period", 52)
+        
+        # 计算一目均衡表各线
+        # 转换线（Tenkan-sen）：9日最高价和最低价的中点
+        data['tenkan_high'] = data['close'].rolling(window=tenkan_period).max()
+        data['tenkan_low'] = data['close'].rolling(window=tenkan_period).min()
+        data['tenkan_sen'] = (data['tenkan_high'] + data['tenkan_low']) / 2
+        
+        # 基准线（Kijun-sen）：26日最高价和最低价的中点
+        data['kijun_high'] = data['close'].rolling(window=kijun_period).max()
+        data['kijun_low'] = data['close'].rolling(window=kijun_period).min()
+        data['kijun_sen'] = (data['kijun_high'] + data['kijun_low']) / 2
+        
+        # 先行带A（Senkou Span A）：转换线和基准线的中点，前移26日
+        data['senkou_span_a'] = ((data['tenkan_sen'] + data['kijun_sen']) / 2).shift(kijun_period)
+        
+        # 先行带B（Senkou Span B）：52日最高价和最低价的中点，前移26日
+        data['senkou_b_high'] = data['close'].rolling(window=senkou_span_b_period).max()
+        data['senkou_b_low'] = data['close'].rolling(window=senkou_span_b_period).min()
+        data['senkou_span_b'] = ((data['senkou_b_high'] + data['senkou_b_low']) / 2).shift(kijun_period)
+        
+        # 迟行带（Chikou Span）：当日收盘价后移26日
+        data['chikou_span'] = data['close'].shift(-kijun_period)
+        
+        # 生成信号
+        signals = pd.Series(0, index=data.index)
+        
+        # 买入条件
+        buy_condition = (
+            (data['close'] > data['tenkan_sen']) & 
+            (data['tenkan_sen'] > data['kijun_sen']) & 
+            (data['close'] > data['senkou_span_a']) & 
+            (data['close'] > data['senkou_span_b'])
+        )
+        signals[buy_condition] = 1
+        
+        # 卖出条件
+        sell_condition = (
+            (data['close'] < data['tenkan_sen']) & 
+            (data['tenkan_sen'] < data['kijun_sen']) & 
+            (data['close'] < data['senkou_span_a']) & 
+            (data['close'] < data['senkou_span_b'])
+        )
+        signals[sell_condition] = -1
+        
+        # 转换线和基准线交叉确认
+        tenkan_kijun_cross_up = (data['tenkan_sen'] > data['kijun_sen']) & (data['tenkan_sen'].shift(1) <= data['kijun_sen'].shift(1))
+        tenkan_kijun_cross_down = (data['tenkan_sen'] < data['kijun_sen']) & (data['tenkan_sen'].shift(1) >= data['kijun_sen'].shift(1))
+        
+        signals[tenkan_kijun_cross_up] = 1
+        signals[tenkan_kijun_cross_down] = -1
+        
+        return signals
+    
     def _calculate_rsi(self, prices: pd.Series, period: int) -> pd.Series:
         """计算RSI指标"""
         delta = prices.diff()
@@ -515,6 +716,31 @@ if __name__ == "__main__":
     # 添加成交量数据
     data['volume'] = np.random.randint(1000, 10000, size=len(data))
     result = agent.run_backtest("volume_weighted", data, {"lookback_period": 20})
+    print(json.dumps(result["performance"], indent=2))
+    
+    # 测试KDJ策略
+    print("\n测试KDJ策略:")
+    result = agent.run_backtest("kdj", data, {"period": 9, "signal_period": 3})
+    print(json.dumps(result["performance"], indent=2))
+    
+    # 测试三重滤网策略
+    print("\n测试三重滤网策略:")
+    result = agent.run_backtest("triple_screen", data, {"long_period": 50, "medium_period": 20, "short_period": 5})
+    print(json.dumps(result["performance"], indent=2))
+    
+    # 测试自适应均线策略
+    print("\n测试自适应均线策略:")
+    result = agent.run_backtest("adaptive_ma", data, {"fast_period": 2, "slow_period": 30, "lookback": 10})
+    print(json.dumps(result["performance"], indent=2))
+    
+    # 测试多因子综合策略
+    print("\n测试多因子综合策略:")
+    result = agent.run_backtest("multi_factor", data, {})
+    print(json.dumps(result["performance"], indent=2))
+    
+    # 测试一目均衡表策略
+    print("\n测试一目均衡表策略:")
+    result = agent.run_backtest("ichimoku", data, {"tenkan_period": 9, "kijun_period": 26, "senkou_span_b_period": 52})
     print(json.dumps(result["performance"], indent=2))
     
     # 生成实盘信号
